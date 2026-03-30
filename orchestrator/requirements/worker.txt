@@ -1,0 +1,3 @@
+# requirements/worker.txt
+-r common.txt
+kubernetes-asyncio==29.0.0

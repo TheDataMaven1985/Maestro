@@ -1,0 +1,3 @@
+# requirements/scheduler.txt
+-r common.txt
+croniter==2.0.2

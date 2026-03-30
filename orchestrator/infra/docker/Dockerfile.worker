@@ -1,0 +1,16 @@
+# infra/docker/Dockerfile.worker
+FROM python:3.11-slim AS builder
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+COPY requirements/ requirements/
+RUN pip install --no-cache-dir --prefix=/install -r requirements/worker.txt
+
+FROM python:3.11-slim AS runtime
+RUN groupadd -r orchestrator && useradd -r -g orchestrator orchestrator
+WORKDIR /app
+COPY --from=builder /install /usr/local
+COPY common/ ./common/
+COPY worker/ ./worker/
+ENV PYTHONPATH=/app PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+USER orchestrator
+CMD ["python", "-m", "worker.worker"]

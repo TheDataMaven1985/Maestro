@@ -1,0 +1,169 @@
+# docker-compose.yml
+# Local development environment for the Orchestrator platform.
+# Starts all services plus their infrastructure dependencies.
+#
+# Usage:
+#   docker compose up -d              # start everything
+#   docker compose up api scheduler   # start specific services
+#   docker compose logs -f scheduler  # tail logs
+#   docker compose down -v            # teardown + delete volumes
+
+
+# Shared configuration via YAML anchors
+
+x-common-env: &common-env
+  DATABASE_URL: postgresql://orchestrator:orchestrator@postgres:5432/orchestrator
+  REDIS_URL: redis://redis:6379/0
+  LOG_LEVEL: INFO
+  JSON_LOGS: "false"          # pretty logs in local dev
+  KUBE_IN_CLUSTER: "false"
+  KUBE_CONFIG_PATH: /root/.kube/config
+
+x-healthcheck-defaults: &healthcheck-defaults
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  start_period: 15s
+
+
+# Services
+
+services:
+
+  # ---- Infrastructure ----
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: orchestrator
+      POSTGRES_PASSWORD: orchestrator
+      POSTGRES_DB: orchestrator
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "pg_isready -U orchestrator"]
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save 60 1 --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "redis-cli", "ping"]
+
+  # ---- Application services ----
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.api
+    ports:
+      - "8000:8000"
+      - "9090:9090"   # Prometheus metrics
+    environment:
+      <<: *common-env
+      HOST: "0.0.0.0"
+      PORT: "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+    restart: unless-stopped
+    volumes:
+      - ./api:/app/api
+      - ./common:/app/common
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.scheduler
+    environment:
+      <<: *common-env
+      TICK_INTERVAL_SECONDS: "10"
+      METRICS_PORT: "9091"
+    ports:
+      - "9091:9091"   # Prometheus metrics
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.worker
+    environment:
+      <<: *common-env
+      CONCURRENCY: "5"
+      # METRICS_PORT: "9092"
+      KUBERNETES_SERVICE_HOST: kubernetes.docker.internal
+      KUBERNETES_SERVICE_PORT: "6443"
+      KUBE_CONFIG_PATH: /app/.kube/config
+      KUBE_CONFIG_DATA: "YXBpVmVyc2lvbjogdjEKY2x1c3RlcnM6Ci0gY2x1c3RlcjoKICAgIGNlcnRpZmljYXRlLWF1dGhvcml0eS1kYXRhOiBMUzB0TFMxQ1JVZEpUaUJEUlZKVVNVWkpRMEZVUlMwdExTMHRDazFKU1VSQ2VrTkRRV1VyWjBGM1NVSkJaMGxKU25obU9UTk5ORGQyU0VGM1JGRlpTa3R2V2tsb2RtTk9RVkZGVEVKUlFYZEdWRVZVVFVKRlIwRXhWVVVLUVhoTlMyRXpWbWxhV0VwMVdsaFNiR042UVdkR2R6QjVUbXBCZWsxcVkzZE9SRWwzVGxSU1lVZEJPSGxOVkVreVRVUk5kMDE2UVRCTmFsVXhUa1p2ZHdwR1ZFVlVUVUpGUjBFeFZVVkJlRTFMWVROV2FWcFlTblZhV0ZKc1kzcERRMEZUU1hkRVVWbEtTMjlhU1doMlkwNUJVVVZDUWxGQlJHZG5SVkJCUkVORENrRlJiME5uWjBWQ1FVeHBjQzlCVUZWb2NFcGlOSHBzVjNWaE0ya3hWbE01VjAxS1VEQTVWMjVIVjI5SlEyZDBVRWRaUVhVdlZrOXhPWEp0Y1Rod1VYZ0tOR3hKTmxWbGRXOTFTakJGVW14V2IwaDFSR3BrTDFsVWRrSlZhMDVLZVc5NFoxVnVNbUk0Y0drdk1uVjZZblpzY1U1S2NXVm5ORmx6TWtzNE1HWkRRd3BuZUVOWFpsZEpLM1kzWlRkMGJETXZUWEJWUzBKUVlqZDJia3gzSzJkRVJYVlhORTUzZFRFd1owMUdaRzkwSzJKWmFUTlJVRzF6VkhKV01sQlJTMmxpQ25veU9EQTVNMjV0TVRCM2JHcEdRMjFMVTA1S2ExbENibm94WVVwVlFVeEtTMUozWXpKNmVXSjRTV1F5UjNsT2RWcE9iMVZRTVhOcGQxRkZjMHhzWVRBS01DdEpSbFI1YVVGWVQyVlpVbk5JYm1Sd05XazVkWEJGZFZCWE5rZGhWR1ZZUzFKWGNrRjRSREpWV1VzMWFGWm9NemRKVG5oM1kweHBTVFJWTTNKRlJncFRjRXBZZUUxU0sybEZPR2RHTVVSWVdGWXhOVUZYUTBkVE5uZzFVVXBqUTBGM1JVRkJZVTVhVFVaamQwUm5XVVJXVWpCUVFWRklMMEpCVVVSQlowdHJDazFCT0VkQk1WVmtSWGRGUWk5M1VVWk5RVTFDUVdZNGQwaFJXVVJXVWpCUFFrSlpSVVpMZW1jMFYzUjZWMDlvU0ZOclRXeHFSbWhzYkM5YVlXUmpVV2tLVFVKVlIwRXhWV1JGVVZGUFRVRjVRME50ZERGWmJWWjVZbTFXTUZwWVRYZEVVVmxLUzI5YVNXaDJZMDVCVVVWTVFsRkJSR2RuUlVKQlJGQkxWM1pqTVFwaFNFcDJOWGR3Um5GSmVsVmFjRk4xT0ZsNU4zZFlUVmxoTVZRNFpreFFURmhxU2tJM05qaHRNSFEyUkRKUGFHYzJkbE00Wm5SV2EwbG9PWEJUVkRCR0NuZEJSR1phTjJkd1pHVXhTMmhNWlZkdlNtaEVZbWg1Wmt0MUsxbE5ZVGRTTWxacVFWRXJWM0pxWTJGUlpXb3JTblZPWnpadWFWbzBiekJpZUVSVlVEUUtTVWxNWWpjeE4xQk1WakEwWW1oUmQxcHVaeklyVUZod09Hd3ZVVzFxTlhGSlYzRlRPVWgyZEVOclRUaEJkVkZUZDNWUFUyVlBWVXRYYm0xV09DOXhNUXAwVm1zMVNqTm1RM3AzUVZkcGFITm5jMGc1WW14MVJqZEZUWE5WUm5kWVdVdDJlbE0zVDJnM1ZVRXdjVVppVUZjeVpISkJUWGhvWlZnNGRWQnlVVlpwQ201SVRsZ3dPRVJYVVVSeGFHOUJUVlo1Y25kcFZqRlFLMG81VWtsR1RGaHRaM2d5U25OdmRIVlBTREZhTUVGSWFrUnNhak00YkV0d1R6VnFabmRyY1VFS1VtTnlWVTVvTUhGYWJGVk1OVXRaUFFvdExTMHRMVVZPUkNCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q2c9PQogICAgc2VydmVyOiBodHRwczovL2t1YmVybmV0ZXMuZG9ja2VyLmludGVybmFsOjY0NDMKICBuYW1lOiBkb2NrZXItZGVza3RvcApjb250ZXh0czoKLSBjb250ZXh0OgogICAgY2x1c3RlcjogZG9ja2VyLWRlc2t0b3AKICAgIHVzZXI6IGRvY2tlci1kZXNrdG9wCiAgbmFtZTogZG9ja2VyLWRlc2t0b3AKY3VycmVudC1jb250ZXh0OiBkb2NrZXItZGVza3RvcApraW5kOiBDb25maWcKdXNlcnM6Ci0gbmFtZTogZG9ja2VyLWRlc2t0b3AKICB1c2VyOgogICAgY2xpZW50LWNlcnRpZmljYXRlLWRhdGE6IExTMHRMUzFDUlVkSlRpQkRSVkpVU1VaSlEwRlVSUzB0TFMwdENrMUpTVVJSYWtORFFXbHhaMEYzU1VKQlowbEpUeTlsYjNCWE5qQnVXVUYzUkZGWlNrdHZXa2xvZG1OT1FWRkZURUpSUVhkR1ZFVlVUVUpGUjBFeFZVVUtRWGhOUzJFelZtbGFXRXAxV2xoU2JHTjZRV1ZHZHpCNVRtcEJlazFxWTNkT1JFbDNUbFJTWVVaM01IbE9la0Y2VFdwamQwNUVTWGRPVkZKaFRVUlplQXBHZWtGV1FtZE9Wa0pCYjFSRWJrNDFZek5TYkdKVWNIUlpXRTR3V2xoS2VrMVNjM2RIVVZsRVZsRlJSRVY0U210aU1rNXlXbGhKZEZwdE9YbE1WMUpzQ21NeWREQmlNMEYzWjJkRmFVMUJNRWREVTNGSFUwbGlNMFJSUlVKQlVWVkJRVFJKUWtSM1FYZG5aMFZMUVc5SlFrRlJRM05tUzNsVFkxcExSV0pLYzI0S1JsVlBTeTlKT1N0VVlsZG1VemxqVkVsWFlWa3lTV2hKVG1aQ2RVeFRNRXhLWTFBMGNtWjVkRk0wYWxaUGF6WkNjSEJQSzNGbFR6azNOR2RRSzFoRVNncHJPRzlZYm1SdVVFOW9WRWhsTVV0UlkwRk5iSFpQTURFNGMxbDNWRTR4TlhWMFZIcHZlVGtyV0dFNFRsTlVUMEZtYkcxMlpETTJNQ3RVV2s5S01IVnZDbkZoYWs4d1ZWSnRVMjE2V2tkMlJ6ZFpiVFV6TWtGNWVHbHBOblp2Y2l0bmIyVlBWMU5sZWxaaGJuTXpMM1pZUlZoc2R6QXhZbkJDZEhrclNqUjVaM0lLVXpNMmRqQktSM2RPWlM5U1ZVSnBiRFphTm1aUVQyOVlkRTl2ZGtKaFFURk9Obmh6T1hSa1JXTlNha2hQZWpSdFlsWlhZa1U1Ukc5dlZscEpUMXBLYkFwTFNFbFdiRVYxVGpSWVJFcDZjSG93S3pGSU1FZ3JNV0Z5VFVWaVExbE1lSE5VUlVwWE16TXdZamR6V2twUlRYTklURFJ6WW1oVWEwTXZLMVUyWjI5eUNtNWtSMnRWU0Vsa1FXZE5Ra0ZCUjJwa1ZFSjZUVUUwUjBFeFZXUkVkMFZDTDNkUlJVRjNTVVp2UkVGVVFtZE9Wa2hUVlVWRVJFRkxRbWRuY2tKblJVWUtRbEZqUkVGcVFVMUNaMDVXU0ZKTlFrRm1PRVZCYWtGQlRVSTRSMEV4VldSSmQxRlpUVUpoUVVaTGVtYzBWM1I2VjA5b1NGTnJUV3hxUm1oc2JDOWFZUXBrWTFGcFRVSXdSMEV4VldSRlVWRlhUVUpUUTBWdFVuWlpNblJzWTJreGJXSXpTWFJhUjFaNllUTlNkbU5FUVU1Q1oydHhhR3RwUnpsM01FSkJVWE5HQ2tGQlQwTkJVVVZCYzJWSVFWWlZablZXYkdZeFJERnJOekZaU2pCcmNXRTBkMGsxYzBkdU1XRXlTVTF5Ym1GeFpXTnZiamRPYlUxQ1dHUkNZbE5EZGpnS01VeHNOVFpTUWxobFdpOHJhSFJaWlRjMllXTnZVMDkzY0ZwWU1EQk1TMmxwZWtaeWNIQlBlWEl6VUhjMGFGbGpjbGxOWVU0eVNGTnNSMWd2YTA4eVVBcEJUV3BaTTFKeE9USTJXSGxUT1VOM0wyWlhPVFEyYWxObWFVVk9kRWxoUlVVd1JYbEhiRkJhYkZGUVNWRkVTa2d5WWxoV2RVbHBjMXBFWWtOQlpVWkpDa1pPVTJaQmJtNURZemgwYTBGTGVIRlZSMVoxT1ZRd01WcEpiMmh2UmtGUmFWWmxOVzh5UW5admJDOUtOVU5aYnpSQ1JGbFRVakJ6TkZSeWNsYzNWVWNLYmpaNVRrNHJXWEJYWkRWS1lWQkVSR3ByU3paWWIwTjBUVVZxYVVGT04xUnFVa1poV1dnemFWcEpTRVExVkZkcVQyZ3JTemhCZGpGak1YUjZlVVZRUVFwSFJuVnhWa0ZYTTNkcldUUkxkWEl3VVd0TVQxRmhOMGRQUVdwQlFYYzlQUW90TFMwdExVVk9SQ0JEUlZKVVNVWkpRMEZVUlMwdExTMHRDZz09CiAgICBjbGllbnQta2V5LWRhdGE6IExTMHRMUzFDUlVkSlRpQlNVMEVnVUZKSlZrRlVSU0JMUlZrdExTMHRMUXBOU1VsRmIzZEpRa0ZCUzBOQlVVVkJja2g1YzJ0dVIxTm9SM2xpU25oV1JHbDJlVkJtYXpJeGJqQjJXRVY1Um0xdFRtbEpVMFJZZDJKcE1IUkRlVmhFQ2l0TE16aHlWWFZKTVZSd1QyZGhZVlIyY1c1cWRtVXJTVVF2YkhkNVdsQkxSalV6V25wNmIxVjRNM1JUYTBoQlJFcGllblJPWmt4SFRVVjZaR1ZpY2xVS09EWk5kbVpzTW5aRVZXdDZaMGcxV25JelpDdDBVR3N5Vkdsa1RIRkxiVzk2ZEVaRldtdHdjekpTY25oMU1rcDFaRGxuVFhOWmIzVnlOa3N2YjB0SWFncHNhMjV6TVZkd04wNHZOekY0UmpWalRrNVhObEZpWTNacFpVMXZTekIwSzNJNVExSnpSRmgyTUZaQldYQmxiV1Z1ZW5weFJqZFVjVXgzVjJkT1ZHVnpDbUpRWWxoU1NFVlplSHB6SzBwdE1WWnRlRkJSTmt0R1YxTkViVk5hVTJoNVJscFNUR3BsUm5kNVl6WmpPVkIwVWpsQ0wzUlhjWHBDUjNkdFF6aGlSWGdLUTFaME9UbEhLemRIVTFWRVRFSjVLMHhITkZVMVFYWXZiRTl2UzBzMU0xSndSa0o1U0ZGSlJFRlJRVUpCYjBsQ1FVSm9SV1ZFUlc5WGJrWlpTMGRKVVFwNU1EVjNTbmswYUdRNFlXZE5TRkJKUmt4MU0xb3dSV3h0V25sbGNsbEpkV1kwY0hGNlEzbEVabTgxYkZwRGN6UnBVSFptZDJsT01GbHRVRUU1THpOakNsWmhaMG81VGpKRVkyVXpORFl3TlZndlFrWm5jV013V0hsWmREbElVVWhzTlRsVldscG1TekE0YnpVdlpVbG5RUzkwVWtKcWVXMWxSVWRhYUdZdlRVMEtXRFozZEZwQ05ubEtUM1JOY2paeWNEazVibFJ2TUVkT1V5OUZOSHBNY2tZMmFYQnlSMGh3TjNKWWQwNDVRMFZPY214NFprTmtlREV4WkZsbmFFRlVUQW93UVUxUmFsVnlZeTloYWpKWGVFdGtVSFpDTjBadEsxVkJaWEZZUzJjeE5FeENNMFF5UVc1emVXdE9TSGxVTDBWMlZrMHZkakJ0ZWpBNVZtRmlhREJhQ21WSU5qSmxVWGxHTlZOeU4xcEZia1ZEVUVGS1VFWlFZV2xQVGtnM1ZpdG1TazVNTm1oMWNEaEJZV2hMYzJoR2MxcElWWGx2WTJSbWNqSnlURVZDWm5ZS04xTXljakJUT0VObldVVkJOVmRpZFZrMGNESlJORXBSV21scFZrRnJiVFpJWjB3eVdUSndlbFpMVkVsSGNUaFdWRlJsZUVWVFl6VmpTblZPV1cxbE1BcDJUSG80WjBnd05HTmpNWFY1TDNkNE1qZ3dOMDVWTVdsdU1GSmhSbTlTY1N0aWJFODFWWEpOYkhCT1FrVlVaMDFPVkZaSFYwUlpWa2x6YWtKMU9GUXpDbVJrZFZOUmNHZExhVWMyYVVsNFVTczVSWGxRTWs1TGNYRmpOSHB1TjJkSmNVczFOalp2YWpObk5sUlNla2hKZHlzeFJEVjJRemhEWjFsRlFYZEllRzBLYkUxT1VVMHlSa2tyYUdjcmJuSk9jRXRpTmpWSVdWZE5ja05EVG1vcmJYY3dZbkJOUnk5dE0wUjBXSEpDYTIwdldsbFhSWE16UVZRNE4xVkpVbEZhY1FwcGIycDNhWFpuUlRVMVozTllaMVk1U0dGWlV5dHVlRlZxTTIweU4xTnZVbGRuU2pSSldYSjNLMlJqWTFoV1V6RXpWVzEwV2poT1JFZ3dia2Q1TjNCSkNsTlljRlpCZFRkaFRrMUVWbVZpWlZCbVJEWjJlRXh0UmxsU1kyOHhWbWN2T1VGRE1sb3pUVU5uV1VGV1IxbzJZbk5WVTI1bFVHdEZURWc1YjAxdVpsa0tRWFJYS3pGNUt6aG1WblZoWlV4bmR6Tm5jQzlXVjJoSVNEQmxiRFJZZDFOVlFpczFaMk56VEZSTFdVRlNWRmxuZWxsUVFYQXhiVWMxVEdGVmF6WkdlZ3BVYzFGbEszWTFUMkV3VkRBelNEZHBPV1k1SzFwYWMxVkZMM05rTVd0UlkzQjRSMUUxYjAxNFoxWjFVV1J1UWtRNFJHSmhOM0ZYWWpoTlpESjZWM0ZsQ21WVk16Z3ZTbEZ1YlRaV1oyUk1RbXR5VmtsTVMxRkxRbWRCVWpkWlVrRmFkRU5hWlVnMGNtcFJZVWxGV0ROQ0wxcHRVVkJzWjFRd1FsSm1VM2Q2UlNzS0t6QkxlbVk1VjNsdFdGSmxRbnA2WmpkUlZWbHRVRFZXZFhOdFVYRnhOWEpJWkRZclp6WTJOREZzSzJsR1VsYzFjR3AwTmpWaFZYQnRiRGRRVjJaUlZRcHNjVTlDVkhKamFXdFRRMFJPYmtSbGNFWkZSVTVQTTI1ck9UbDFhVkI0WkVGMGJUaHZaM2RWWVZkUllVdENZMjFvYjFVMFNrdHFjMFo1UmxGdGNubGtDblkyUjA1QmIwZENRVXRSUVhBd2JHMXpOV3R5WkM5SVJVOUZPVTQwVFdwc0wwSXdjUzgyVjFkeU1HSmpZelp2WVRocVVsaGpOM2t6TWk5M1kxSlVaMWtLT1VoT1JYRnlWMHhpWW5wMVIxcHZUR1l2Ym5OWVRsRmtPV1V2U1c1eVRFUm9UMlpsWkdKUVl6Wm1SMUJyYmxkWmNEUmtia2xyU2pSS2VuUlFaeXR6WVFwNmRFSnpabE5RVjJ4TGRYVmhTV2MyVUd4NldEQm5UMWxpZDFkc1kzWmFMMUpsWW5CSFpXSjVhRkZSVGxCRUwxQlVPR1JsQ2kwdExTMHRSVTVFSUZKVFFTQlFVa2xXUVZSRklFdEZXUzB0TFMwdENnPT0K"
+    command: >
+      sh -c "mkdir -p /root/.kube && 
+             echo $$KUBE_CONFIG_DATA | base64 -d > /root/.kube/config && 
+             python -m orchestrator.worker"
+    extra_hosts:
+      - "kubernetes.docker.internal:host-gateway"
+      # In local dev, worker uses host kubeconfig to talk to a local cluster
+    ports:
+      - "9092:9092"   # Prometheus metrics
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ---- Observability ----
+
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    ports:
+      - "9099:9090"
+    volumes:
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    depends_on:
+      - api
+      - scheduler
+      - worker
+
+  grafana:
+    image: grafana/grafana:10.2.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+
+# Volumes
+
+volumes:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  kube_config_store:
